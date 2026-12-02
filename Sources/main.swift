@@ -155,27 +155,44 @@ class XDRApp: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(toggleBrightnessPopover(_:))
 
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 96))
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 172, height: 66))
+        let sliderRowFrame = NSRect(x: 8, y: 30, width: 156, height: 30)
+        let sliderRow = NSView(frame: NSRect(origin: .zero, size: sliderRowFrame.size))
 
         let initialPercent = minimumPercent + (boostLevel - 1.0) / boostPerPercent
 
         let label = NSTextField(labelWithString: String(format: "%.0f%%", initialPercent))
-        label.frame = NSRect(x: 16, y: 64, width: 188, height: 16)
+        label.frame = NSRect(x: 108, y: 7, width: 38, height: 16)
+        label.alignment = .right
         label.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        view.addSubview(label)
+        sliderRow.addSubview(label)
         self.percentLabel = label
 
         let slider = NSSlider(
             value: initialPercent, minValue: minimumPercent, maxValue: maximumPercent,
             target: self, action: #selector(sliderChanged(_:))
         )
-        slider.frame = NSRect(x: 14, y: 42, width: 192, height: 16)
+        slider.frame = NSRect(x: 9, y: 6, width: 96, height: 18)
         slider.isContinuous = true
         slider.setAccessibilityLabel("Brightness Scale")
-        view.addSubview(slider)
+        sliderRow.addSubview(slider)
+
+        var sliderContainer = sliderRow
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: sliderRowFrame)
+            glass.style = .regular
+            glass.cornerRadius = sliderRowFrame.height / 2
+            glass.contentView = sliderRow
+            sliderContainer = glass
+        }
+        #endif
+        sliderContainer.frame = sliderRowFrame
+        view.addSubview(sliderContainer)
 
         let quitButton = NSButton(title: "Quit", target: self, action: #selector(quit))
-        quitButton.frame = NSRect(x: 148, y: 8, width: 58, height: 24)
+        quitButton.frame = NSRect(x: 110, y: 4, width: 54, height: 22)
+        quitButton.controlSize = .small
         quitButton.bezelStyle = .rounded
         quitButton.keyEquivalent = "q"
         quitButton.keyEquivalentModifierMask = .command
