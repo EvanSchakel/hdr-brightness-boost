@@ -19,7 +19,27 @@ if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-
 // MARK: - Renderer
 
 class Renderer: NSObject, MTKViewDelegate {
-    var commandQueue: MTLCommandQueue
+    private let commandQueue: MTLCommandQueue
+    private var startLevel = 1.0
+    private var targetLevel = 1.0
+    private var transitionStart: CFTimeInterval = 0
+    private var transitionDuration: CFTimeInterval = 0
+
+    func setLevel(_ level: Double, duration: CFTimeInterval) {
+        let now = CACurrentMediaTime()
+        startLevel = self.level(at: now)
+        targetLevel = level
+        transitionStart = now
+        transitionDuration = duration
+    }
+
+    private func level(at time: CFTimeInterval) -> Double {
+        guard transitionDuration > 0, time < transitionStart + transitionDuration else {
+            return targetLevel
+        }
+        let remaining = 1.0 - (time - transitionStart) / transitionDuration
+        return targetLevel + (startLevel - targetLevel) * remaining * remaining
+    }
 
     init(device: MTLDevice) {
         self.commandQueue = device.makeCommandQueue()!
@@ -28,6 +48,9 @@ class Renderer: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        let level = level(at: CACurrentMediaTime())
+        view.clearColor = MTLClearColor(red: level, green: level, blue: level, alpha: 1.0)
+
         // The clear pass fills the uniform HDR texture without a shader.
         guard let desc = view.currentRenderPassDescriptor,
               let buf = commandQueue.makeCommandBuffer(),
@@ -66,7 +89,11 @@ class XDRApp: NSObject, NSApplicationDelegate {
     var boostLevel: Double = 1.0
     var activeLevel: Double = 1.0
     var percentLabel: NSTextField?
-    private var pendingSliderChange: DispatchWorkItem?
+    private let idleFrameRate = 10
+    private let adjustmentFrameRate = 30
+    private let transitionDuration: CFTimeInterval = 0.09
+    private var isHDREnabled = false
+    private var sliderSettleTimer: Timer?
     private struct ScreenConfiguration: Equatable {
         let id: UInt32?
         let frame: NSRect
@@ -134,23 +161,23 @@ class XDRApp: NSObject, NSApplicationDelegate {
     /// when the slider produces near-identical values.
     private let levelTolerance: Double = 0.001
 
-    func updateClearColor(force: Bool = false) {
-        let isHDROn = NSScreen.screens.contains {
-            $0.maximumExtendedDynamicRangeColorComponentValue > 1.0
+    func updateClearColor(force: Bool = false, adjusting: Bool = false, refreshHDR: Bool = true) {
+        if refreshHDR {
+            isHDREnabled = NSScreen.screens.contains {
+                $0.maximumExtendedDynamicRangeColorComponentValue > 1.0
+            }
         }
-        let targetLevel = isHDROn ? boostLevel : 1.0
-
-        // Use tolerance-based comparison to avoid updating on
-        // insignificant floating-point differences.
+        let targetLevel = isHDREnabled ? boostLevel : 1.0
         guard force || abs(activeLevel - targetLevel) > levelTolerance else { return }
 
         activeLevel = targetLevel
-        log("System HDR Status: \(isHDROn ? "ON" : "OFF"), applying multiplier: \(activeLevel)x")
-        for view in boostViews {
-            view.clearColor = MTLClearColor(
-                red: activeLevel, green: activeLevel,
-                blue: activeLevel, alpha: 1.0
-            )
+        boostRenderer?.setLevel(targetLevel, duration: adjusting ? transitionDuration : 0)
+        if adjusting {
+            for view in boostViews where view.preferredFramesPerSecond != adjustmentFrameRate {
+                view.preferredFramesPerSecond = adjustmentFrameRate
+            }
+        } else {
+            log("System HDR Status: \(isHDREnabled ? "ON" : "OFF"), applying multiplier: \(activeLevel)x")
         }
     }
 
@@ -222,8 +249,10 @@ class XDRApp: NSObject, NSApplicationDelegate {
         fade.frame = frame
         fade.startPoint = CGPoint(x: 0.5, y: 0)
         fade.endPoint = CGPoint(x: 0.5, y: 1)
-        fade.colors = [CGColor(gray: 0, alpha: 1), CGColor(gray: 0, alpha: 1), CGColor(gray: 0, alpha: 0)]
-        fade.locations = [0, NSNumber(value: 2.0 / 3.0), 1]
+        let opaque = CGColor(gray: 0, alpha: 1)
+        let transparent = CGColor(gray: 0, alpha: 0)
+        fade.colors = [opaque, opaque, transparent, transparent]
+        fade.locations = [0, 0.55, 0.83, 1]
         fade.mask = shape
         surface.wantsLayer = true
         surface.layer?.mask = fade
@@ -351,35 +380,46 @@ class XDRApp: NSObject, NSApplicationDelegate {
         let percent = sender.doubleValue
         percentLabel?.stringValue = String(format: "%.0f%%", percent)
 
-        // Keep the label live while the slider moves. Apply only the settled value
-        // so rapid dragging cannot churn the HDR overlays or preference writes.
-        pendingSliderChange?.cancel()
-        let change = DispatchWorkItem { [weak self] in
-            self?.applySliderLevel(percent)
+        boostLevel = multiplier(for: percent)
+
+        if !isReconfiguring {
+            if boostLevel > 1.0 && overlayWindows.isEmpty {
+                setupOverlayWindows(adjusting: true)
+            } else if !overlayWindows.isEmpty {
+                updateClearColor(adjusting: true, refreshHDR: false)
+            }
         }
-        pendingSliderChange = change
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: change)
+
+        // Let the last transition finish before saving or releasing the overlays.
+        sliderSettleTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.20, repeats: false) { [weak self] _ in
+            self?.finishSliderAdjustment()
+        }
+        sliderSettleTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func applySliderLevel(_ percent: Double) {
-        pendingSliderChange = nil
-        boostLevel = multiplier(for: percent)
+    private func finishSliderAdjustment() {
+        sliderSettleTimer = nil
         UserDefaults.standard.set(boostLevel, forKey: "boostLevel")
-
-        guard !isReconfiguring else { return }
         if boostLevel == 1.0 {
             teardownOverlayWindows()
-            activeLevel = 1.0
-        } else if overlayWindows.isEmpty {
-            setupOverlayWindows()
         } else {
-            updateClearColor()
+            for view in boostViews {
+                view.preferredFramesPerSecond = idleFrameRate
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if sliderSettleTimer != nil {
+            UserDefaults.standard.set(boostLevel, forKey: "boostLevel")
         }
     }
 
     // MARK: - XDR Overlay
 
-    func setupOverlayWindows() {
+    func setupOverlayWindows(adjusting: Bool = false) {
         let screens = NSScreen.screens
         lastScreenConfiguration = screens.map(ScreenConfiguration.init)
         guard boostLevel > 1.0, !screens.isEmpty else { return }
@@ -416,7 +456,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
             boostView.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
             boostView.layer?.isOpaque = false
             // Keep presenting the HDR surface while the boost is active.
-            boostView.preferredFramesPerSecond = 10
+            boostView.preferredFramesPerSecond = adjusting ? adjustmentFrameRate : idleFrameRate
             // The clear color is spatially uniform. Keep the window full size
             // while rendering one quarter as many pixels in each dimension.
             boostView.autoResizeDrawable = false
@@ -438,7 +478,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
             boostViews.append(boostView)
         }
 
-        updateClearColor(force: true)
+        updateClearColor(force: true, adjusting: adjusting)
         for window in overlayWindows {
             window.orderFrontRegardless()
         }
