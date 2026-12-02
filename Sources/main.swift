@@ -197,13 +197,9 @@ class XDRApp: NSObject, NSApplicationDelegate {
             let glass = NSGlassEffectView(frame: frame)
             glass.style = .regular
             glass.cornerRadius = 0
-            glass.contentView = controls
+            glass.contentView = NSView(frame: frame)
             surface = glass
-        } else {
-            fallback.addSubview(controls)
         }
-        #else
-        fallback.addSubview(controls)
         #endif
 
         // The wider top edge meets the menu bar. The lower edge has a slight
@@ -217,11 +213,24 @@ class XDRApp: NSObject, NSApplicationDelegate {
                              control: CGPoint(x: frame.width - 12, y: 0))
         outline.addLine(to: CGPoint(x: frame.width, y: frame.height))
         outline.closeSubpath()
-        let mask = CAShapeLayer()
-        mask.frame = frame
-        mask.path = outline
+        let shape = CAShapeLayer()
+        shape.frame = frame
+        shape.path = outline
+
+        // Fade only the material. The slider and percentage sit above the mask.
+        let fade = CAGradientLayer()
+        fade.frame = frame
+        fade.startPoint = CGPoint(x: 0.5, y: 0)
+        fade.endPoint = CGPoint(x: 0.5, y: 1)
+        fade.colors = [CGColor(gray: 0, alpha: 1), CGColor(gray: 0, alpha: 1), CGColor(gray: 0, alpha: 0)]
+        fade.locations = [0, NSNumber(value: 2.0 / 3.0), 1]
+        fade.mask = shape
         surface.wantsLayer = true
-        surface.layer?.mask = mask
+        surface.layer?.mask = fade
+
+        let content = NSView(frame: frame)
+        content.addSubview(surface)
+        content.addSubview(controls)
 
         let panel = BrightnessPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                                     backing: .buffered, defer: false)
@@ -231,7 +240,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
         panel.level = .popUpMenu
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        panel.contentView = surface
+        panel.contentView = content
         brightnessPanel = panel
     }
 
