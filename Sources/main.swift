@@ -43,6 +43,7 @@ class Renderer: NSObject, MTKViewDelegate {
 
 class XDRApp: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
+    private let brightnessPopover = NSPopover()
     var device: MTLDevice!
     var boostRenderer: Renderer?
     var overlayWindows: [NSWindow] = []
@@ -151,19 +152,15 @@ class XDRApp: NSObject, NSApplicationDelegate {
         statusItem.button?.title = "[HDR]"
         statusItem.button?.setAccessibilityLabel("HDR Brightness Boost")
 
-        let menu = NSMenu()
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(toggleBrightnessPopover(_:))
 
-        let levelHeader = NSMenuItem(title: "Brightness Scale", action: nil, keyEquivalent: "")
-        levelHeader.isEnabled = false
-        menu.addItem(levelHeader)
-
-        let sliderItem = NSMenuItem()
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 44))
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 96))
 
         let initialPercent = minimumPercent + (boostLevel - 1.0) / boostPerPercent
 
         let label = NSTextField(labelWithString: String(format: "%.0f%%", initialPercent))
-        label.frame = NSRect(x: 16, y: 24, width: 188, height: 16)
+        label.frame = NSRect(x: 16, y: 64, width: 188, height: 16)
         label.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         view.addSubview(label)
         self.percentLabel = label
@@ -172,20 +169,31 @@ class XDRApp: NSObject, NSApplicationDelegate {
             value: initialPercent, minValue: minimumPercent, maxValue: maximumPercent,
             target: self, action: #selector(sliderChanged(_:))
         )
-        slider.frame = NSRect(x: 14, y: 4, width: 192, height: 16)
+        slider.frame = NSRect(x: 14, y: 42, width: 192, height: 16)
         slider.isContinuous = true
+        slider.setAccessibilityLabel("Brightness Scale")
         view.addSubview(slider)
 
-        sliderItem.view = view
-        menu.addItem(sliderItem)
+        let quitButton = NSButton(title: "Quit", target: self, action: #selector(quit))
+        quitButton.frame = NSRect(x: 148, y: 8, width: 58, height: 24)
+        quitButton.bezelStyle = .rounded
+        quitButton.keyEquivalent = "q"
+        quitButton.keyEquivalentModifierMask = .command
+        view.addSubview(quitButton)
 
-        menu.addItem(NSMenuItem.separator())
+        let controller = NSViewController()
+        controller.view = view
+        brightnessPopover.contentViewController = controller
+        brightnessPopover.contentSize = view.frame.size
+        brightnessPopover.behavior = .transient
+    }
 
-        let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
+    @objc private func toggleBrightnessPopover(_ sender: NSStatusBarButton) {
+        if brightnessPopover.isShown {
+            brightnessPopover.performClose(sender)
+        } else {
+            brightnessPopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        }
     }
 
     // MARK: - Watchdog & Display Changes
