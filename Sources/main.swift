@@ -1,5 +1,6 @@
 import Cocoa
 import MetalKit
+import QuartzCore
 
 // MARK: - Kill switch: `HDRBrightnessBoost --kill` terminates any running instance
 if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-k") {
@@ -39,11 +40,19 @@ class Renderer: NSObject, MTKViewDelegate {
     }
 }
 
+// MARK: - Brightness Strip
+
+private final class BrightnessPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 // MARK: - Application Delegate
 
 class XDRApp: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
-    private let brightnessPopover = NSPopover()
+    private var brightnessPanel: BrightnessPanel!
+    private var localPanelMonitor: Any?
+    private var globalPanelMonitor: Any?
     var device: MTLDevice!
     var boostRenderer: Renderer?
     var overlayWindows: [NSWindow] = []
@@ -153,64 +162,126 @@ class XDRApp: NSObject, NSApplicationDelegate {
         statusItem.button?.setAccessibilityLabel("HDR Brightness Boost")
 
         statusItem.button?.target = self
-        statusItem.button?.action = #selector(toggleBrightnessPopover(_:))
+        statusItem.button?.action = #selector(statusButtonClicked(_:))
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: 172, height: 66))
-        let sliderRowFrame = NSRect(x: 8, y: 30, width: 156, height: 30)
-        let sliderRow = NSView(frame: NSRect(origin: .zero, size: sliderRowFrame.size))
-
+        let frame = NSRect(x: 0, y: 0, width: 156, height: 25)
+        let controls = NSView(frame: frame)
         let initialPercent = minimumPercent + (boostLevel - 1.0) / boostPerPercent
 
         let label = NSTextField(labelWithString: String(format: "%.0f%%", initialPercent))
-        label.frame = NSRect(x: 108, y: 7, width: 38, height: 16)
+        label.frame = NSRect(x: 103, y: 4, width: 37, height: 16)
         label.alignment = .right
         label.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        sliderRow.addSubview(label)
-        self.percentLabel = label
+        controls.addSubview(label)
+        percentLabel = label
 
         let slider = NSSlider(
             value: initialPercent, minValue: minimumPercent, maxValue: maximumPercent,
             target: self, action: #selector(sliderChanged(_:))
         )
-        slider.frame = NSRect(x: 9, y: 6, width: 96, height: 18)
+        slider.frame = NSRect(x: 15, y: 3, width: 86, height: 18)
+        slider.controlSize = .small
         slider.isContinuous = true
         slider.setAccessibilityLabel("Brightness Scale")
-        sliderRow.addSubview(slider)
+        controls.addSubview(slider)
 
-        var sliderContainer = sliderRow
+        let fallback = NSVisualEffectView(frame: frame)
+        fallback.material = .menu
+        fallback.blendingMode = .behindWindow
+        fallback.state = .active
+        var surface: NSView = fallback
+
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: sliderRowFrame)
+            let glass = NSGlassEffectView(frame: frame)
             glass.style = .regular
-            glass.cornerRadius = sliderRowFrame.height / 2
-            glass.contentView = sliderRow
-            sliderContainer = glass
+            glass.cornerRadius = 0
+            glass.contentView = controls
+            surface = glass
+        } else {
+            fallback.addSubview(controls)
         }
+        #else
+        fallback.addSubview(controls)
         #endif
-        sliderContainer.frame = sliderRowFrame
-        view.addSubview(sliderContainer)
 
-        let quitButton = NSButton(title: "Quit", target: self, action: #selector(quit))
-        quitButton.frame = NSRect(x: 110, y: 4, width: 54, height: 22)
-        quitButton.controlSize = .small
-        quitButton.bezelStyle = .rounded
-        quitButton.keyEquivalent = "q"
-        quitButton.keyEquivalentModifierMask = .command
-        view.addSubview(quitButton)
+        // The wider top edge meets the menu bar. The lower edge has a slight
+        // radius so the two diagonal corners do not alias against the desktop.
+        let outline = CGMutablePath()
+        outline.move(to: CGPoint(x: 0, y: frame.height))
+        outline.addLine(to: CGPoint(x: 11, y: 2))
+        outline.addQuadCurve(to: CGPoint(x: 15, y: 0), control: CGPoint(x: 12, y: 0))
+        outline.addLine(to: CGPoint(x: frame.width - 15, y: 0))
+        outline.addQuadCurve(to: CGPoint(x: frame.width - 11, y: 2),
+                             control: CGPoint(x: frame.width - 12, y: 0))
+        outline.addLine(to: CGPoint(x: frame.width, y: frame.height))
+        outline.closeSubpath()
+        let mask = CAShapeLayer()
+        mask.frame = frame
+        mask.path = outline
+        surface.wantsLayer = true
+        surface.layer?.mask = mask
 
-        let controller = NSViewController()
-        controller.view = view
-        brightnessPopover.contentViewController = controller
-        brightnessPopover.contentSize = view.frame.size
-        brightnessPopover.behavior = .transient
+        let panel = BrightnessPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                    backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .popUpMenu
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
+        panel.contentView = surface
+        brightnessPanel = panel
     }
 
-    @objc private func toggleBrightnessPopover(_ sender: NSStatusBarButton) {
-        if brightnessPopover.isShown {
-            brightnessPopover.performClose(sender)
-        } else {
-            brightnessPopover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+    @objc private func statusButtonClicked(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            closeBrightnessPanel()
+            let menu = NSMenu()
+            let quitItem = NSMenuItem(title: "Quit HDR Brightness Boost", action: #selector(quit), keyEquivalent: "q")
+            quitItem.target = self
+            menu.addItem(quitItem)
+            NSMenu.popUpContextMenu(menu, with: event, for: sender)
+            return
         }
+
+        if brightnessPanel.isVisible {
+            closeBrightnessPanel()
+            return
+        }
+
+        guard let window = sender.window, let screen = window.screen else { return }
+        let anchor = window.convertToScreen(sender.convert(sender.bounds, to: nil))
+        let width = brightnessPanel.frame.width
+        let originX = min(max(anchor.midX - width / 2, screen.frame.minX), screen.frame.maxX - width)
+        brightnessPanel.setFrameOrigin(NSPoint(x: originX, y: anchor.minY - brightnessPanel.frame.height))
+        brightnessPanel.makeKeyAndOrderFront(nil)
+
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        globalPanelMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            self?.closeBrightnessPanel()
+        }
+        localPanelMonitor = NSEvent.addLocalMonitorForEvents(matching: [clicks, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    self.closeBrightnessPanel()
+                    return nil
+                }
+            } else if event.window !== self.brightnessPanel && event.window !== self.statusItem.button?.window {
+                self.closeBrightnessPanel()
+            }
+            return event
+        }
+    }
+
+    private func closeBrightnessPanel() {
+        brightnessPanel.orderOut(nil)
+        if let monitor = localPanelMonitor { NSEvent.removeMonitor(monitor) }
+        if let monitor = globalPanelMonitor { NSEvent.removeMonitor(monitor) }
+        localPanelMonitor = nil
+        globalPanelMonitor = nil
     }
 
     // MARK: - Watchdog & Display Changes
