@@ -148,14 +148,8 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
     func setupStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            if let image = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: "HDR Brightness Boost") {
-                image.isTemplate = true
-                button.image = image
-            } else {
-                button.title = "[HDR]"
-            }
-        }
+        statusItem.button?.title = "[HDR]"
+        statusItem.button?.setAccessibilityLabel("HDR Brightness Boost")
 
         let menu = NSMenu()
 
